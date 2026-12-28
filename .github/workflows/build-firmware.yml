@@ -1,0 +1,99 @@
+name: Build Drumboy Pro V1.11
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+    paths:
+      - '.github/workflows/build-firmware.yml'
+      - 'scripts/**'
+      - 'patches/**'
+      - 'tests/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout custom project
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned upstream firmware source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Randomwaves/Drumboy-Pro
+          ref: aaf8878038dd2c760a29ae05de654d56a07f6e08
+          path: upstream
+          sparse-checkout: |
+            02 Software/Drumboy-Pro-App-H723
+            02 Software/Firmware
+          persist-credentials: false
+
+      - name: Install ARM toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-dev libstdc++-arm-none-eabi-newlib
+          arm-none-eabi-g++ --version
+
+      - name: Verify official update and test verifier
+        run: |
+          python3 -m unittest discover -s tests -p 'test_*.py'
+          python3 scripts/verify_update.py 'upstream/02 Software/Firmware/Drumboy_Pro_Fw_01_11.bin' --raw 'upstream/02 Software/Firmware/Drumboy-Pro-App-H723.bin'
+
+      - name: Build and verify unmodified upstream application
+        run: python3 scripts/build_firmware.py --upstream upstream --out build/baseline --label baseline
+
+      - name: Apply custom patches
+        run: |
+          set -euo pipefail
+          for patch in patches/*.patch; do
+            git -C upstream apply --check "$PWD/$patch"
+            git -C upstream apply "$PWD/$patch"
+          done
+          git -C upstream diff --check
+
+      - name: Test pad flash on host
+        run: |
+          g++ -std=c++11 -Wall -Wextra -Werror -I 'upstream/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller' tests/test_pad_flash.cpp -o build/test_pad_flash
+          ./build/test_pad_flash
+
+      - name: Build and verify modified application
+        run: |
+          python3 scripts/build_firmware.py --upstream upstream --out build/custom --label custom
+          if cmp -s build/baseline/Drumboy-Pro-App-H723.bin build/custom/Drumboy-Pro-App-H723.bin; then
+            echo 'Custom application unexpectedly identical to baseline' >&2
+            exit 1
+          fi
+          mkdir -p build/delivery
+          cp build/custom/Drumboy_Pro_Fw_01_11.bin build/custom/SHA256SUMS.txt build/custom/build-report.json build/delivery/
+          cp build/baseline/build-report.json build/delivery/baseline-build-report.json
+          printf 'Experimental, not hardware-tested. Keep the original V1.11 update and SD backup. Only the packaged .bin belongs in SD root.\n' > build/delivery/INSTALL_WARNING.txt
+
+      - name: Upload custom SD update
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Drumboy-Pro-V1.11-Custom-SD-update
+          path: build/delivery/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: firmware-build-diagnostics
+          path: |
+            build/**/*.log
+            build/**/*.map
+            build/**/build-report.json
+          if-no-files-found: ignore
+          retention-days: 7
