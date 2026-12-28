@@ -1,0 +1,162 @@
+diff --git a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.cpp b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.cpp
+index 0d72710..23b2775 100644
+--- a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.cpp	
++++ b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.cpp	
+@@ -2103,6 +2103,8 @@ void Controller::keyboard_action() {
+                             ledLayerSelectFlag = true;
+                             ledLayerSelectData = 0x03 << (selectedEncoderBank * 2);
+                         } else {
++                            // Direct pad hit only: do not flash for transport or modifier combinations.
++                            if (!aboutShown && !alertFlag) padFlash[layerNum].trigger();
+                             if (layerAudible(layerNum) && layerPlayable(layerNum)) layer_playBeat(layerNum, 1.0f);
+                             if (recordActive) {
+                                 if (!metronome.precountState) {
+@@ -8264,6 +8266,9 @@ void Controller::lcd_update() {
+     // Encoder steps of this loop pass end up in one panel redraw.
+     panel_refresh();
+ 
++    // 8c. Hand-played pad acknowledgement: update only changed text labels, in the UI loop.
++    lcd_updatePadFlash();
++
+     // 9. SD REMOVAL ALERT
+     // Requested by interruptSd (TIM17); drawn here so it never interrupts another LCD transfer.
+     if (sdRemovedAlertFlag) {
+@@ -8272,6 +8277,17 @@ void Controller::lcd_update() {
+     }
+ }
+ 
++void Controller::lcd_updatePadFlash() {
++    const bool canDraw = statusBoxReady && !aboutShown && menu != INIT_MENU && menu != TEST_MENU;
++    const uint32_t now = HAL_GetTick();
++    for (uint8_t i = 0; i < kLayerLibrarySize; ++i) {
++        if (padFlash[i].update(now, canDraw)) {
++            lcd_drawLayerTab_NumData(i);
++            lcd_drawLayerTab_InstData(i);
++        }
++    }
++}
++
+ // Boot fades (logo, menu panels, layer rows) keep the speed they had before the D-cache (2026-11-26, user decision).
+ // Each step draws the image with its alpha, lasts at least as long as the old uncached draw did, then waits delay_ ms
+ // as before. From the cached SDRAM the draw is about twice as fast, so without the floor the animation ran faster.
+@@ -11387,7 +11403,13 @@ void Controller::lcd_drawLayerTab_NumData(uint8_t layerNum_) {
+ 
+     // 2. VALUE DRAW
+     // Draw layer number label.
++    const bool flash = padFlash[layerNum_].visible();
++    if (flash) {
++        lcd.setForeColor(BLACK);
++        lcd.setBackColor(CYAN);
++    }
+     lcd.drawText(kDataLayerNum[layerNum_], 2, kLayerTextNumberX, kLayerTextY[layerNum_]);
++    if (flash) lcd_setLayerTabState(layerNum_);
+ }
+ 
+ void Controller::lcd_drawLayerTab_InstData(uint8_t layerNum_) {
+@@ -11409,6 +11431,13 @@ void Controller::lcd_drawLayerTab_InstData(uint8_t layerNum_) {
+     // 3. SYNTH MARK before the M box (blank for SAMPLE), then the name
+     lcd_drawLayerTab_SourceIcon(layerNum_);
+ 
++    // A short inverse-colour pulse on the label, without repainting the song lane or M/F/S boxes.
++    const bool flash = padFlash[layerNum_].visible();
++    if (flash) {
++        lcd.setForeColor(BLACK);
++        lcd.setBackColor(CYAN);
++    }
++
+     // 4. VALUE DRAW
+     // Draw loaded instrument short label (synth layers: the engine name, left aligned like an instrument).
+     if (layerIsSynth(layerNum_)) {
+@@ -11419,13 +11448,15 @@ void Controller::lcd_drawLayerTab_InstData(uint8_t layerNum_) {
+         t[12] = '\0';
+         memcpy(t, n, strnlen(n, 12));
+         lcd.drawText(t, 12, kLayerTextInstX, kLayerTextY[layerNum_]);
++        if (flash) lcd_setLayerTabState(layerNum_);
+         return;
+     }
+     // no instrument: the "------------" placeholder dimmed in two tones like the rows (WHITE rows GRAY_60, GRAY_75 rows
+     // GRAY_45), also on the selected row (its number and lines show the selection; 2026-11-27, user decision); a name
+     // stays in the row colour
+-    if ((layer.instLoadedData.nameShortL[0] == '-') || (layer.instLoadedData.nameShortL[0] == '\0')) lcd.setForeColor((layerNum_ % 2) ? GRAY_45 : GRAY_60);
++    if (!flash && ((layer.instLoadedData.nameShortL[0] == '-') || (layer.instLoadedData.nameShortL[0] == '\0'))) lcd.setForeColor((layerNum_ % 2) ? GRAY_45 : GRAY_60);
+     lcd.drawText(layer.instLoadedData.nameShortL, 12, kLayerTextInstX, kLayerTextY[layerNum_]);
++    if (flash) lcd_setLayerTabState(layerNum_);
+ }
+ 
+ void Controller::lcd_drawLayerTab_SourceIcon(uint8_t layerNum_) {
+diff --git a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.h b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.h
+index da1cd52..17ac429 100644
+--- a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.h	
++++ b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.h	
+@@ -54,6 +54,8 @@ extern "C" TIM_HandleTypeDef htim17;                                    // Sd ch
+ extern "C" TIM_HandleTypeDef htim23;                                    // Beat sync timer
+ extern "C" TIM_HandleTypeDef htim24;                                    // Limit alert timer
+ 
++#include "PadFlash.h"
++
+ class Controller {
+     // menu adapters on common/ui (MenuPages.h) read the module state
+     friend class FilterMenu;
+@@ -231,6 +233,7 @@ class Controller {
+     uint16_t playX;                                                     // Horizontal pixel position of the playhead
+     float playXRatio;                                                   // Normalized 0.0-1.0 position of the playhead
+     RGB16Color playColor;                                               // Color of the UI playhead
++    PadFlash padFlash[kLayerLibrarySize];                                // Transient feedback; never serialized
+ 
+     /* Center Panel / Status Box / Tab Value Bar ----------------- */
+ 
+@@ -604,6 +607,7 @@ class Controller {
+     void lcd_initialize();
+     void lcd_test(TestMode mode_);
+     void lcd_update();
++    void lcd_updatePadFlash();
+     void lcd_drawLogo(bool animate_);
+     void lcd_clearLogo(bool animate_);
+     void lcd_drawPage(bool animate_);
+diff --git a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/PadFlash.h b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/PadFlash.h
+new file mode 100644
+index 0000000..fd7f96b
+--- /dev/null
++++ b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/PadFlash.h	
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include <stdint.h>
++
++// UI-only state machine, one instance per physical instrument pad.
++// Updated exclusively by the main loop; no ISR drawing, delays or saved state.
++class PadFlash {
++public:
++    static constexpr uint32_t durationMs = 100u;
++
++    void trigger() { pending_ = true; }
++    bool visible() const { return visible_; }
++
++    // True only when the two layer labels need repainting.
++    bool update(uint32_t now, bool canDraw) {
++        if (!canDraw) {
++            // ABOUT / startup covers the rows and repaints them when closed.
++            pending_ = false;
++            visible_ = false;
++            return false;
++        }
++        if (pending_) {
++            pending_ = false;
++            started_ = now;
++            const bool changed = !visible_;
++            visible_ = true;
++            return changed;
++        }
++        // Unsigned subtraction also handles HAL tick wraparound.
++        if (visible_ && (uint32_t)(now - started_) >= durationMs) {
++            visible_ = false;
++            return true;
++        }
++        return false;
++    }
++
++private:
++    uint32_t started_ = 0;
++    bool pending_ = false;
++    bool visible_ = false;
++};
