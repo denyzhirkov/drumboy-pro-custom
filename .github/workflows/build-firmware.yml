@@ -3,7 +3,7 @@ name: Build Drumboy Pro V1.11
 on:
   workflow_dispatch:
   push:
-    branches: [master, main]
+    branches: [master, main, diagnostics]
     paths:
       - '.github/workflows/build-firmware.yml'
       - 'scripts/**'
@@ -66,6 +66,11 @@ jobs:
           g++ -std=c++11 -Wall -Wextra -Werror -I 'upstream/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller' tests/test_pad_flash.cpp -o build/test_pad_flash
           ./build/test_pad_flash
 
+      - name: Test diagnostics counters on host
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I 'upstream/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller' tests/test_diag.cpp -o build/test_diag
+          ./build/test_diag
+
       - name: Build and verify modified application
         run: |
           python3 scripts/build_firmware.py --upstream upstream --out build/custom --label custom
@@ -81,7 +86,7 @@ jobs:
       - name: Upload custom SD update
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: Drumboy-Pro-V1.11-Custom-SD-update
+          name: Drumboy-Pro-V1.11-DIAGNOSTICS-SD-update
           path: build/delivery/
           if-no-files-found: error
           retention-days: 30

@@ -1,0 +1,738 @@
+diff --git a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.cpp b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.cpp
+index 23b2775..1da1e7d 100644
+--- a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.cpp	
++++ b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.cpp	
+@@ -2,6 +2,7 @@
+ #include "FileConvert.h"
+ #include "ProductGraphs.h"
+ #include "../Global/MenuIcon.h"
++#include <cstdarg>
+ 
+ // Holds the sequencer (TIM15) off the beats while a song edit rewrites them. 2026-11-27 review: the hold used to disable
+ // the TIM15 interrupt, and a hold longer than one tick (the edits redraw the lanes / the graph inside it) lost every tick
+@@ -603,10 +604,70 @@ void Controller::initialize() {
+     }
+ }
+ 
++/* DIAGNOSTICS (long CENTER on ABOUT; diagnostics build only, Diag.h) --------------------------------------------*/
++
++extern "C" {
++extern volatile uint32_t sdRetryCount, sdFailCount;  // sd_diskio.c
++extern volatile uint64_t sdReadCycles;
++extern volatile uint32_t sdReadSectors, sdReadCalls, sdLastError;
++DRESULT SD_readDiag(BYTE* buff, DWORD sector, UINT count);
++int SD_recoverDiag(void);
++}
++
++static diag::SdCounters diagSdCounters() { return {sdReadCycles, sdReadSectors, sdReadCalls}; }
++
++// a load is measured from the start of its function to any of its returns
++struct DiagLoadScope {
++    diag::LoadMeter& m;
++    DiagLoadScope(diag::LoadMeter& m_, diag::LoadKind kind_) : m(m_) { m.begin(kind_, dwt_getMicros(), diagSdCounters()); }
++    ~DiagLoadScope() { m.end(dwt_getMicros(), diagSdCounters()); }
++};
++
++static const uint16_t kDiagX = 30, kDiagY = 142, kDiagPitch = 18;
++static const uint16_t kDiagColX[3] = {192, 264, 336};  // right edges of LIVE / WORST / PEAK
++static const uint16_t kDiagX2 = 400;
++static const uint8_t kDiagSdRow = 10;                  // first speed row of the SD test
++// CLKDIV of the SDMMC and how often the test area is read at it (the first one is the speed of the firmware)
++static const struct { uint8_t div, passes; } kDiagSdSpeed[4] = {{32, 2}, {16, 2}, {10, 3}, {5, 5}};
++static const uint32_t kDiagSdChunk = 48;               // sectors of one read: the 24 KB sample load buffer
++static const uint32_t kDiagSdSectors = kDiagSdChunk * 170;  // 4.2 MB
++static uint8_t sdLoadBuffer[24576] __attribute__((aligned(32)));  // shared by the sample loader and the SD test
++
++static void diagText(Lcd& lcd_, uint8_t row_, uint16_t x_, LcdAlign align_, RGB16Color color_, uint8_t width_, const char* format_, ...) {
++    // padded to width_ characters, so it covers a longer old text
++    char t[64], p[64];
++    va_list args;
++    va_start(args, format_);
++    vsnprintf(t, sizeof(t), format_, args);
++    va_end(args);
++    if (width_ > sizeof(p) - 1) width_ = sizeof(p) - 1;
++    const size_t n = strnlen(t, width_);
++    memset(p, ' ', width_);
++    memcpy(p + ((align_ == RIGHT) ? (width_ - n) : 0), t, n);
++    lcd_.setAlignment(align_);
++    lcd_.setForeColor(color_);
++    lcd_.drawText(p, width_, x_, kDiagY + (row_ * kDiagPitch));
++}
++
++static void diagTextStyle(Lcd& lcd_) {
++    lcd_.setBackColor(BLACK);
++    lcd_.setFont(FONT_07x09);
++}
++
+ void Controller::update() {
+     /// @brief Main execution loop handling state transitions, I/O processing, and system tasks.
+     /// Orchestrates high-level logic based on hardware flags and user input.
+ 
++    // DIAGNOSTICS: one pass, without ABOUT (its own drawing) and without loads (measured on their own)
++    struct LoopScope {
++        Controller& c;
++        const uint32_t start = dwt_getMicros(), loads = c.diagLoad.finished;
++        const bool about = (c.panelType == PANEL_ABOUT);
++        ~LoopScope() {
++            if (!about && (c.panelType != PANEL_ABOUT) && (c.diagLoad.finished == loads)) c.diagLoop.add(dwt_getMicros() - start, c.menu);
++        }
++    } loopScope{*this};
++
+     // I2S DMA error or rx overrun (HAL_I2S_ErrorCallback / the audio block): restart the stream (2026-11-27; it stayed
+     // silent until a reboot)
+     // (at most every 500 ms, so an overrun that comes back at once cannot keep it restarting)
+@@ -637,8 +698,10 @@ void Controller::update() {
+         led_action();
+ 
+         // Push buffered graphical changes to the LCD.
++        const uint32_t lcdStart = dwt_getMicros();
+         lcd_update();
+         lcd_updateSongCursor();  // SONG grid cursor line
++        if (panelType != PANEL_ABOUT) diagLcd.add(dwt_getMicros() - lcdStart, menu);
+ 
+         // 4. FILESYSTEM MAINTENANCE
+         // Recover SD subsystem if media access is lost.
+@@ -6110,6 +6173,7 @@ SdResult Controller::sd_checkFile(uint8_t fileNum_) {
+ SdResult Controller::sd_loadFile(uint8_t fileNum_) {
+     /// @brief Loads a project file and reconstructs runtime state in two verified phases.
+     /// Applies global parameters, validates instrument/sample references, and restores song beats.
++    DiagLoadScope diagScope(diagLoad, diag::LOAD_PROJECT);
+ 
+     SdResult result = SD_ERROR;
+     char data[(kSongByteSize > 1500) ? kSongByteSize : 1500] = {};  // main block, then one song block
+@@ -6988,6 +7052,7 @@ SdResult Controller::sd_checkDrumkit(uint8_t kitNum_) {
+ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
+     /// @brief Loads a drumkit file and reconstructs runtime state.
+     /// Decodes processor/layer parameters and validates referenced assets.
++    DiagLoadScope diagScope(diagLoad, diag::LOAD_KIT);
+ 
+     SdResult result = SD_ERROR;
+     uint8_t drumkitVersion = 1;
+@@ -9832,6 +9897,10 @@ void Controller::panel_refresh() {
+     /// (encoder, GLOBAL, MIDI, file load) is covered and several encoder steps end up in one redraw.
+ 
+     if ((panelType == PANEL_NONE) || alertFlag) return;
++    if ((panelType == PANEL_ABOUT) && diagView) {
++        lcd_refreshDiag();
++        return;
++    }
+     if (panelType == PANEL_ABOUT) {  // drawn once, only its SYNC / MIDI rows follow a change
+         if (lcd_aboutIoKey() != aboutIoKey) lcd_refreshAboutIo();
+         return;
+@@ -10434,6 +10503,185 @@ void Controller::lcd_refreshFlow() {
+     }
+ }
+ 
++void Controller::lcd_drawDiag() {
++    /// @brief The fixed part of the page over the whole layer area, then every value once.
++    aboutShown = true;  // the layer rows are not drawn, lcd_restoreAboutArea() brings them back
++    diagTextStyle(lcd);
++    lcd.clearRect(kLayerLineX, kPanelY, kLayerLineWidth, kPanelHeight);
++    lcd.clearRect(kAboutHeaderX, kAboutHeaderY, kAboutHeaderWidth, kAboutHeaderHeight);
++
++    static const char* const kStage[diag::ST_COUNT] = {"OTHER", "SAMPLES", "SYNTHS", "SENDS", "FILTERS", "EFFECTS", "REVERB", "EQ", "OUTPUT"};
++    diagText(lcd, 0, kDiagX, LEFT, CYAN, 11, "AUDIO %%");
++    diagText(lcd, 0, kDiagColX[0], RIGHT, GRAY_50, 5, "LIVE");
++    diagText(lcd, 0, kDiagColX[1], RIGHT, GRAY_50, 5, "WORST");
++    diagText(lcd, 0, kDiagColX[2], RIGHT, GRAY_50, 5, "PEAK");
++    for (uint8_t i = 0; i < diag::ST_COUNT; i++) diagText(lcd, 1 + i, kDiagX, LEFT, GRAY_50, 9, "%s", kStage[i]);
++    diagText(lcd, 10, kDiagX, LEFT, CYAN, 9, "TOTAL");
++    diagText(lcd, 11, kDiagX, LEFT, GRAY_50, 9, "VOICES");
++    diagText(lcd, 12, kDiagX, LEFT, GRAY_50, 12, "BLOCK CYCLES");
++    diagText(lcd, 13, kDiagX, LEFT, GRAY_50, 12, "LATE BLOCKS");
++    diagText(lcd, 14, kDiagX, LEFT, GRAY_50, 12, "JITTER US");
++    diagText(lcd, 15, kDiagX, LEFT, GRAY_50, 12, "CORE KHZ");
++
++    diagText(lcd, 0, kDiagX2, LEFT, CYAN, 20, "MAIN LOOP MS");
++    diagText(lcd, 4, kDiagX2, LEFT, CYAN, 20, "LAST LOAD");
++    diagText(lcd, 9, kDiagX2, LEFT, CYAN, 20, "SD READ TEST");
++    diagText(lcd, 15, kDiagX2, LEFT, GRAY_50, 56, "HOLD CENTER: SD TEST, THEN RESET WORST   BUILD D1");
++    for (uint8_t i = 0; i < 4; i++) lcd_drawDiagSdRow(i);
++    lcd.setAlignment(LEFT);
++    diagTick = HAL_GetTick() - 500u;
++    lcd_refreshDiag();
++}
++
++void Controller::lcd_drawDiagSdRow(uint8_t row_) {
++    static const char* const kState[] = {"-", "READING", "OK", "ERROR", "WRONG DATA", "SKIPPED"};
++    diagTextStyle(lcd);
++    const diag::SdTestRow& r = diagSd[row_];
++    const uint32_t khz = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SDMMC) / (2000u * kDiagSdSpeed[row_].div);
++    char code[12] = "";
++    if (r.state == diag::SDT_ERROR) snprintf(code, sizeof(code), "%lX", (unsigned long)r.error);
++    const RGB16Color color = (r.state == diag::SDT_OK) ? WHITE : (((r.state == diag::SDT_ERROR) || (r.state == diag::SDT_MISMATCH)) ? MAGENTA : GRAY_50);
++    diagText(lcd, kDiagSdRow + row_, kDiagX2, LEFT, color, 56, "%5lu KHZ  %5lu KB/S  PASS %u/%u  %s %s", (unsigned long)khz, (unsigned long)r.kbPerSec,
++             (unsigned)r.passes, (unsigned)kDiagSdSpeed[row_].passes, kState[r.state], code);
++    lcd.setAlignment(LEFT);
++}
++
++void Controller::lcd_refreshDiag() {
++    /// @brief Main loop (panel_refresh) while the page is open: the values, twice a second.
++    if ((HAL_GetTick() - diagTick) < 500u) return;
++    diagTick = HAL_GetTick();
++
++    const uint32_t primask = __get_PRIMASK();
++    __disable_irq();
++    const diag::AudioMeter a = diag::audio;
++    diag::audio.takeLive();
++    __set_PRIMASK(primask);
++
++    diagTextStyle(lcd);
++    auto percent = [&](uint8_t row_, uint8_t col_, uint32_t cycles_, RGB16Color color_) {
++        const uint32_t v = diag::permille(cycles_, a.period);
++        diagText(lcd, row_, kDiagColX[col_], RIGHT, color_, 6, "%lu.%lu", (unsigned long)(v / 10), (unsigned long)(v % 10));
++    };
++    for (uint8_t i = 0; i < diag::ST_COUNT; i++) {
++        percent(1 + i, 0, a.live.stage[i], WHITE);
++        percent(1 + i, 1, a.worst.stage[i], WHITE);
++        percent(1 + i, 2, a.peak[i], GRAY_75);
++    }
++    percent(10, 0, a.live.total, CYAN);
++    percent(10, 1, a.worst.total, CYAN);
++    diagText(lcd, 11, kDiagColX[0], RIGHT, WHITE, 6, "%lu", (unsigned long)a.live.voices);
++    diagText(lcd, 11, kDiagColX[1], RIGHT, WHITE, 6, "%lu", (unsigned long)a.worst.voices);
++    diagText(lcd, 12, kDiagColX[1], RIGHT, WHITE, 8, "%lu", (unsigned long)a.period);
++    diagText(lcd, 13, kDiagColX[1], RIGHT, a.missed ? MAGENTA : WHITE, 8, "%lu", (unsigned long)a.missed);
++    const uint32_t jitter = (a.maxGap > a.period) ? (a.maxGap - a.period) : 0;
++    diagText(lcd, 14, kDiagColX[1], RIGHT, WHITE, 8, "%lu", (unsigned long)(jitter / (SystemCoreClock / 1000000u)));
++    diagText(lcd, 15, kDiagColX[1], RIGHT, WHITE, 8, "%lu", (unsigned long)(HAL_RCC_GetSysClockFreq() / 1000u));
++
++    auto loopRow = [&](uint8_t row_, const char* name_, const diag::TimeMeter& m_) {
++        const uint32_t avg = m_.average();
++        diagText(lcd, row_, kDiagX2, LEFT, WHITE, 56, "%s AVG %lu.%03lu  MAX %lu.%lu  MENU %lu", name_, (unsigned long)(avg / 1000), (unsigned long)(avg % 1000),
++                 (unsigned long)(m_.max / 1000), (unsigned long)((m_.max % 1000) / 100), (unsigned long)m_.maxTag);
++    };
++    loopRow(1, "SCREEN", diagLcd);
++    loopRow(2, "TOTAL ", diagLoop);
++
++    static const char* const kKind[] = {"NONE YET", "SAMPLE", "DRUMKIT", "PROJECT"};
++    const diag::LoadInfo& l = diagLoad.last;
++    diagText(lcd, 5, kDiagX2, LEFT, WHITE, 56, "%s  %lu MS  SAMPLES %lu  %lu KB", kKind[l.kind], (unsigned long)(l.us / 1000), (unsigned long)l.samples, (unsigned long)(l.bytes / 1000));
++    diagText(lcd, 6, kDiagX2, LEFT, WHITE, 56, "CARD %lu MS  READS %lu  %lu KB", (unsigned long)(l.sdCycles / (SystemCoreClock / 1000u)), (unsigned long)l.sdCalls,
++             (unsigned long)(((uint64_t)l.sdSectors * 512u) / 1000u));
++    diagText(lcd, 7, kDiagX2, LEFT, sdRetryCount ? MAGENTA : WHITE, 56, "CARD RETRIES %lu  FAILS %lu", (unsigned long)sdRetryCount, (unsigned long)sdFailCount);
++    diagText(lcd, 14, kDiagX2, LEFT, GRAY_50, 40, "TEST AREA DATA %lu %%", (unsigned long)diagSdDataPercent);
++    lcd.setAlignment(LEFT);
++}
++
++// The SDMMC clock while no transfer runs (SD_read returns with the card back in TRANSFER state). hsd2.Init.ClockDiv
++// stays as it is: a new initialisation of the card always goes back to the speed of the firmware.
++static void diagSdClock(uint32_t div_) {
++    MODIFY_REG(hsd2.Instance->CLKCR, SDMMC_CLKCR_CLKDIV, div_);
++    HAL_Delay(2);
++}
++
++bool Controller::diag_sdPass(uint32_t sector_, uint32_t count_, uint32_t& hash_, uint64_t& cycles_, uint32_t* nonZero_) {
++    /// @brief Reads the test area once (read only, past FatFs, without the retries of SD_read). false: a read failed.
++    hash_ = 2166136261u;
++    for (uint32_t s = 0; s < count_; s += kDiagSdChunk) {
++        const uint32_t start = cycleNow();
++        const DRESULT res = SD_readDiag(sdLoadBuffer, sector_ + s, kDiagSdChunk);
++        cycles_ += cycleSince(start);
++        if (res != RES_OK) return false;
++        const uint32_t* w = (const uint32_t*)sdLoadBuffer;
++        hash_ = diag::hashWords(hash_, w, sizeof(sdLoadBuffer) / 4);
++        if (nonZero_) {
++            for (uint32_t i = 0; i < sizeof(sdLoadBuffer) / 4; i++) *nonZero_ += (w[i] != 0);
++        }
++    }
++    return true;
++}
++
++void Controller::diag_runSdTest() {
++    /// @brief Long CENTER on the page: reads the same 4 MB at four card speeds and compares the data with the first
++    /// pass at the speed of the firmware. Writes nothing. The main loop waits ~10 s, the sound goes on.
++    for (uint8_t i = 0; i < 4; i++) diagSd[i] = diag::SdTestRow();
++    diagSdDataPercent = 0;
++    const uint32_t volume = (sd.fs.n_fatent > 2) ? (uint32_t)((sd.fs.n_fatent - 2) * sd.fs.csize) : 0;
++    bool stop = !sd.ready || (volume < kDiagSdSectors);
++    uint32_t reference = 0;
++    for (uint8_t i = 0; i < 4; i++) {
++        diag::SdTestRow& r = diagSd[i];
++        if (stop) {
++            r.state = diag::SDT_SKIPPED;
++            lcd_drawDiagSdRow(i);
++            continue;
++        }
++        r.state = diag::SDT_RUN;
++        lcd_drawDiagSdRow(i);
++        diagSdClock(kDiagSdSpeed[i].div);
++        uint64_t cycles = 0;
++        while (r.passes < kDiagSdSpeed[i].passes) {
++            uint32_t hash = 0, nonZero = 0;
++            const bool first = (i == 0) && (r.passes == 0);
++            if (!diag_sdPass(sd.fs.database, kDiagSdSectors, hash, cycles, first ? &nonZero : nullptr)) {
++                r.state = diag::SDT_ERROR;
++                r.error = sdLastError;
++                break;
++            }
++            if (first) {
++                reference = hash;
++                diagSdDataPercent = (nonZero * 100u) / (kDiagSdSectors * 128u);
++            } else if (hash != reference) {
++                r.state = diag::SDT_MISMATCH;
++                break;
++            }
++            r.passes++;
++            const uint64_t us = cycles / (SystemCoreClock / 1000000u);
++            r.kbPerSec = us ? (uint32_t)(((uint64_t)r.passes * kDiagSdSectors * 512u * 1000u) / us) : 0;
++            lcd_drawDiagSdRow(i);
++        }
++        if (r.state == diag::SDT_RUN) r.state = diag::SDT_OK;
++        else stop = true;  // no faster speed after a failed one
++        diagSdClock(kDiagSdSpeed[0].div);
++        if (r.state == diag::SDT_ERROR) SD_recoverDiag();  // back at the safe speed
++        lcd_drawDiagSdRow(i);
++    }
++    // the card must work again at the speed of the firmware; otherwise it is mounted again, as the sample loader does
++    if (sd.ready && (volume >= kDiagSdSectors)) {
++        uint32_t hash = 0;
++        uint64_t cycles = 0;
++        if (!diag_sdPass(sd.fs.database, kDiagSdChunk, hash, cycles, nullptr)) {
++            sd_unmount();
++            sd_mount();
++        }
++    }
++    const uint32_t primask = __get_PRIMASK();
++    __disable_irq();
++    diag::audio.takeLive();
++    diag::audio.resetMax();
++    __set_PRIMASK(primask);
++    diagLcd = diag::TimeMeter();
++    diagLoop = diag::TimeMeter();
++}
++
+ /* GLOBAL · ABOUT (PANEL_ABOUT, long CENTER; 2026-11-30) -------------------------------------------------------*/
+ 
+ void Controller::lcd_drawAbout() {
+@@ -10441,6 +10689,10 @@ void Controller::lcd_drawAbout() {
+     /// logo on the left, DRUMBOY PRO / RANDOMWAVES and two columns of five rows on the right (Global.h kAbout...).
+     /// Drawn once; the SD card size is read when it opens.
+ 
++    if (diagView) {  // an alert closed over the page: panel_open() draws it again
++        lcd_drawDiag();
++        return;
++    }
+     aboutShown = true;
+     lcd.setBackColor(BLACK);
+ 
+@@ -12314,6 +12566,16 @@ uint8_t Controller::hw_readVersion() {
+ void Controller::global_openAbout() {
+     /// @brief Long CENTER: GLOBAL · ABOUT, from any menu (GLOBAL is entered first). CENTER or another menu closes it.
+     if (alertFlag) return;
++    if ((menu == GLOBAL_MENU) && globalAboutView) {  // DIAGNOSTICS: ABOUT -> the page -> the SD read test
++        if (!diagView) {
++            diagView = true;
++            lcd_drawDiag();
++        } else {
++            diag_runSdTest();
++        }
++        return;
++    }
++    diagView = false;
+     if (menu != GLOBAL_MENU) {
+         global_select(true);  // the menu transition opens ABOUT directly (one clear, one draw)
+         return;
+@@ -17401,6 +17663,7 @@ void Controller::layerInst_setSampleSelected(uint8_t layerNum_, int16_t sample_)
+ void Controller::layerInst_setSampleLoaded(uint8_t layerNum_) {
+     /// @brief Loads selected sample into SDRAM sector and updates active playback binding.
+     /// Handles metadata copy, sector allocation, PCM conversion, normalization, and UI refresh.
++    DiagLoadScope diagScope(diagLoad, diag::LOAD_SAMPLE);
+ 
+     // 1. FATFS PRE-CLEANUP
+     // Force-close any previous file handle to start from clean FatFs state.
+@@ -17458,13 +17721,13 @@ void Controller::layerInst_setSampleLoaded(uint8_t layerNum_) {
+             // {1,2,3,4}), so a chunk boundary never lands mid-sample. Any multiple of 6144
+             // inherits that same guarantee, so 4x keeps the property while quadrupling read
+             // throughput.
+-            const uint32_t rawArraySize = 24576;
++            const uint32_t rawArraySize = sizeof(sdLoadBuffer);
+             // 32-byte aligned and every read after the first starts on a sector boundary of the file
+             // (see the read loop): FatFs then moves whole sectors by DMA straight to rawArray + 0.
+             // The SDMMC DMA can only write to 4-byte aligned addresses; a WAV whose audio does not
+             // start at a 4-byte position (ffmpeg's LIST chunk puts it at 110 instead of 44) used to
+             // land 2 bytes off in most reads (wrong channel, clicks at every 24 KB read).
+-            static uint8_t rawArray[rawArraySize] __attribute__((aligned(32)));
++            uint8_t* const rawArray = sdLoadBuffer;
+ 
+             // Determine Format Coefficients
+             uint32_t sRate = layer.wavLoadedData.fmt_chunk.sampleRate;
+@@ -17697,6 +17960,7 @@ void Controller::layerInst_setSampleLoaded(uint8_t layerNum_) {
+                     if (sdramDataCounter == 0) sampleReadFailed = true;
+ 
+                     if (!sampleReadFailed) {
++                        diagLoad.sample(bytesReadTotal);
+                         // Finalize Normalization Factor
+                         float peak = (fabsf(minFloat) > fabsf(maxFloat)) ? fabsf(minFloat) : fabsf(maxFloat);
+                         float normValue = 1.0f / (peak < 0.00001f ? 1.0f : peak);
+diff --git a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.h b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.h
+index 17ac429..76a9cce 100644
+--- a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.h	
++++ b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Controller.h	
+@@ -55,6 +55,7 @@ extern "C" TIM_HandleTypeDef htim23;                                    // Beat
+ extern "C" TIM_HandleTypeDef htim24;                                    // Limit alert timer
+ 
+ #include "PadFlash.h"
++#include "Diag.h"
+ 
+ class Controller {
+     // menu adapters on common/ui (MenuPages.h) read the module state
+@@ -674,6 +675,18 @@ class Controller {
+     void lcd_refreshAboutIo();                                          // those four rows again after a change
+     void lcd_restoreAboutArea();                                        // the layer list and M F S header back after ABOUT
+     void lcd_refreshFlow();
++    // DIAGNOSTICS build: long CENTER on ABOUT opens the page, once more runs the SD read test (Diag.h)
++    bool diagView = false;
++    uint32_t diagTick = 0;
++    diag::TimeMeter diagLcd = {}, diagLoop = {};                        // lcd_update() / a whole main loop pass, without ABOUT and loads
++    diag::LoadMeter diagLoad = {};
++    diag::SdTestRow diagSd[4] = {};
++    uint32_t diagSdDataPercent = 0;                                     // words of the test area that are not 0
++    void lcd_drawDiag();
++    void lcd_refreshDiag();
++    void lcd_drawDiagSdRow(uint8_t row_);
++    void diag_runSdTest();
++    bool diag_sdPass(uint32_t sector_, uint32_t count_, uint32_t& hash_, uint64_t& cycles_, uint32_t* nonZero_);
+     void lcd_drawFlowBox(uint8_t id_, bool full_);                     // full_: frame + clear (view opens), else columns only
+     void lcd_drawFlowColumns(const int16_t* ys_, uint16_t x0_, uint16_t n_, uint16_t y0_, uint16_t h_, int16_t fillBase_, RGB16Color fill_, RGB16Color curve_);
+     void lcd_drawFlowLfoRow(uint8_t lfoNum_, bool full_);
+diff --git a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/ControllerAudio.cpp b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/ControllerAudio.cpp
+index f04f8ee..f1bf06c 100644
+--- a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/ControllerAudio.cpp	
++++ b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/ControllerAudio.cpp	
+@@ -1403,10 +1403,19 @@ void synthStartNote(SynthVoice& v_, int8_t semis_, uint32_t gate_, bool legato_,
+ #define LINE_IN_INPUT_SCALE 2.32830644e-10f
+ #define LINE_IN_LPF_COEF 0.643923f
+ 
++// DIAGNOSTICS build: what every stage of the block costs (Diag.h). The barrier keeps the stages' memory work on its side.
++DSP_DTCM diag::AudioMeter diag::audio;
++#define DIAG_MARK(stage_)                            \
++    do {                                             \
++        __asm volatile("" ::: "memory");             \
++        diag::audio.mark(diag::stage_, cycleNow());  \
++    } while (0)
++
+ DSP_ITCM void Controller::processAudioBlock(uint32_t* inputBuffer_, uint32_t* outputBuffer_) {
+     /// @brief One I2S block: voices, parallel FILTER / EFFECT / REVERB routing, master EQ, output stage.
+ 
+     const uint32_t blockCycleStart = cycleNow();
++    diag::audio.begin(blockCycleStart);
+ 
+     // 0. I2S ERROR FLAG POLL
+     // Count and clear overrun/underrun. The HAL never enables these interrupts, so polling
+@@ -1468,6 +1477,7 @@ DSP_ITCM void Controller::processAudioBlock(uint32_t* inputBuffer_, uint32_t* ou
+     }
+ 
+     // 1. SOURCES
++    DIAG_MARK(ST_OTHER);
+     bool live[kSources];
+     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+         // after a SAMPLE / SYNTH switch the voice of the old source fades out next to the new one (it was cut)
+@@ -1501,6 +1511,9 @@ DSP_ITCM void Controller::processAudioBlock(uint32_t* inputBuffer_, uint32_t* ou
+                 sv.stage = ENV_OFF;
+             }
+         }
++        if (live[i]) diag::audio.cur.voices++;
++        if (layerIsSynth(i)) DIAG_MARK(ST_SYNTH);
++        else DIAG_MARK(ST_SAMPLE);
+     }
+ #if DSP_LAYER_ONLY
+     live[kSrcMetro] = false;
+@@ -1511,6 +1524,8 @@ DSP_ITCM void Controller::processAudioBlock(uint32_t* inputBuffer_, uint32_t* ou
+     live[kSrcLineIn] = audio_lineIn(inputBuffer_, g.src[kSrcLineIn]);
+ #endif
+ 
++    DIAG_MARK(ST_OTHER);
++
+     // 2. MODULE STATE OF THIS BLOCK
+ #if DSP_LAYER_ONLY
+     const bool f1On = false, f2On = false, e1On = false, e2On = false, revOn = false;
+@@ -1616,6 +1631,8 @@ DSP_ITCM void Controller::processAudioBlock(uint32_t* inputBuffer_, uint32_t* ou
+ 
+     for (uint8_t s = 0; s < kSources; s++) g.wasLive[s] = live[s];
+ 
++    DIAG_MARK(ST_SENDS);
++
+     // 4. FILTER 1 / 2 (per destination: FIL-1 on a(1-b), FIL-1 then FIL-2 on ab, FIL-2 on (1-a)b)
+     {
+         // ENV followers read the inputs of their filter
+@@ -1666,6 +1683,8 @@ DSP_ITCM void Controller::processAudioBlock(uint32_t* inputBuffer_, uint32_t* ou
+         }
+     }
+ 
++    DIAG_MARK(ST_FILTER);
++
+     // 5. EFFECT 1 / 2: wet only, return = MIX, REV send from the return
+     float* revIn = g.bus[D_REV][S_NONE];
+     float* mono = g.bus[D_DRY][S_NONE];
+@@ -1748,6 +1767,8 @@ DSP_ITCM void Controller::processAudioBlock(uint32_t* inputBuffer_, uint32_t* ou
+         if (rv > 0.0f || fx.rev.cur > 0.0f) g.used[D_REV][S_NONE] = true;
+     }
+ 
++    DIAG_MARK(ST_EFFECT);
++
+     // 6. REVERB: LOW CUT, PREDELAY, combs, all-pass, SURROUND; return equal power
+     {
+         ReverbDsp& rv = g.rev;
+@@ -1788,6 +1809,8 @@ DSP_ITCM void Controller::processAudioBlock(uint32_t* inputBuffer_, uint32_t* ou
+         }
+     }
+ 
++    DIAG_MARK(ST_REVERB);
++
+     // 7. MASTER EQ (stereo), ACTIVE crossfades in 10 ms
+ #if !DSP_LAYER_ONLY
+     {
+@@ -1857,6 +1880,8 @@ DSP_ITCM void Controller::processAudioBlock(uint32_t* inputBuffer_, uint32_t* ou
+     }
+ #endif
+ 
++    DIAG_MARK(ST_EQ);
++
+     // 7b. SAFETY NET: a non-finite value (none is known to occur) would latch in the filter / effect / reverb / EQ /
+     // synth states and keep the output silent until a reboot. The output's exponent bits are tested once per block
+     // (-ffast-math removes isnan); on a hit every DSP state is cleared and the block goes out silent (2026-11-27).
+@@ -1901,6 +1926,9 @@ DSP_ITCM void Controller::processAudioBlock(uint32_t* inputBuffer_, uint32_t* ou
+ 
+     // 8. OUTPUT STAGE
+     audio_output(g.outL, g.outR, outputBuffer_);
++    DIAG_MARK(ST_OUTPUT);
++    if (!initBlock) diag::audio.end(cycleNow());
++    else diag::audio.running = false;  // the one-time setup block may be long: no gap is measured from it
+ 
+     // 9. AUDIO LOAD MEASUREMENT (not the one-time setup block)
+     const uint32_t blockCycles = cycleSince(blockCycleStart);
+diff --git a/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Diag.h b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Diag.h
+new file mode 100644
+index 0000000..4ef3645
+--- /dev/null
++++ b/02 Software/Drumboy-Pro-App-H723/Core/Library/Controller/Diag.h	
+@@ -0,0 +1,171 @@
++#pragma once
++
++// DIAGNOSTICS build only: counters behind the GLOBAL · ABOUT · DIAGNOSTICS page (long CENTER twice).
++// Plain data and arithmetic, no HAL: tests/test_diag.cpp runs it on the host. Times come in as arguments.
++
++#include <stdint.h>
++
++namespace diag {
++
++/* Audio block --------------------------------------------------------------*/
++
++enum Stage : uint8_t { ST_OTHER = 0, ST_SAMPLE, ST_SYNTH, ST_SENDS, ST_FILTER, ST_EFFECT, ST_REVERB, ST_EQ, ST_OUTPUT, ST_COUNT };
++
++struct Block {
++    uint32_t stage[ST_COUNT];
++    uint32_t total;
++    uint32_t voices;
++};
++
++// Written by the audio interrupt only; the main loop copies and resets it with interrupts off. All zero = reset
++// (it lives in DTCM, zeroed by the startup).
++struct AudioMeter {
++    Block cur;                // the block being measured
++    Block live;               // the longest block since takeLive()
++    Block worst;              // the longest block since resetMax(), with its own breakdown
++    uint32_t peak[ST_COUNT];  // the longest run of every stage since resetMax() (not from one block)
++    uint32_t period;          // cycles between two blocks, average of 1024 (0 until known)
++    uint32_t maxGap;          // longest distance between two block starts
++    uint32_t missed;          // blocks that did not finish within one period, or started over half a period late
++    uint32_t start, last, sum, count;
++    bool running, wasOver;
++
++    inline __attribute__((always_inline)) void begin(uint32_t now_) {
++        if (running) {
++            const uint32_t gap = now_ - start;
++            const bool late = (period != 0) && (gap > period + (period / 2));
++            if (late && !wasOver) missed++;
++            if ((period != 0) && (gap > maxGap)) maxGap = gap;
++            if (!late) {
++                sum += gap;
++                if (++count == 1024) {
++                    period = sum / 1024;
++                    sum = 0;
++                    count = 0;
++                }
++            }
++        }
++        running = true;
++        wasOver = false;
++        start = now_;
++        last = now_;
++        for (uint8_t i = 0; i < ST_COUNT; i++) cur.stage[i] = 0;
++        cur.voices = 0;
++    }
++
++    // the time since the last mark belongs to stage_
++    inline __attribute__((always_inline)) void mark(Stage stage_, uint32_t now_) {
++        cur.stage[stage_] += now_ - last;
++        last = now_;
++    }
++
++    inline __attribute__((always_inline)) void end(uint32_t now_) {
++        cur.total = now_ - start;
++        if ((period != 0) && (cur.total > period)) {
++            missed++;
++            wasOver = true;
++        }
++        for (uint8_t i = 0; i < ST_COUNT; i++) {
++            if (cur.stage[i] > peak[i]) peak[i] = cur.stage[i];
++        }
++        if (cur.total > live.total) live = cur;
++        if (cur.total > worst.total) worst = cur;
++    }
++
++    void takeLive() { live = Block(); }
++    void resetMax() {
++        worst = Block();
++        for (uint8_t i = 0; i < ST_COUNT; i++) peak[i] = 0;
++        maxGap = 0;
++        missed = 0;
++    }
++};
++
++extern AudioMeter audio;  // ControllerAudio.cpp, in DTCM
++
++// share of the block period in 0.1 %
++inline uint32_t permille(uint32_t cycles_, uint32_t period_) { return period_ ? (uint32_t)(((uint64_t)cycles_ * 1000u) / period_) : 0; }
++
++/* Main loop ----------------------------------------------------------------*/
++
++struct TimeMeter {
++    uint32_t max;     // us
++    uint32_t maxTag;  // what ran then (the menu)
++    uint64_t sum;
++    uint32_t count;
++    void add(uint32_t us_, uint32_t tag_) {
++        sum += us_;
++        count++;
++        if (us_ > max) {
++            max = us_;
++            maxTag = tag_;
++        }
++    }
++    uint32_t average() const { return count ? (uint32_t)(sum / count) : 0; }
++};
++
++/* Loads --------------------------------------------------------------------*/
++
++enum LoadKind : uint8_t { LOAD_NONE = 0, LOAD_SAMPLE, LOAD_KIT, LOAD_PROJECT };
++
++struct SdCounters {
++    uint64_t cycles;   // inside SD_read
++    uint32_t sectors;
++    uint32_t calls;
++};
++
++struct LoadInfo {
++    LoadKind kind;
++    uint32_t us;
++    uint64_t sdCycles;
++    uint32_t sdSectors, sdCalls;
++    uint32_t samples, bytes;  // sample files and their audio data
++};
++
++// A kit or a project loads its samples through the same function as a single sample: the outermost one counts.
++struct LoadMeter {
++    LoadInfo last;
++    LoadInfo cur;
++    uint32_t startUs, depth, finished;
++    SdCounters startSd;
++
++    void begin(LoadKind kind_, uint32_t us_, const SdCounters& sd_) {
++        if (depth++ != 0) return;
++        cur = LoadInfo();
++        cur.kind = kind_;
++        startUs = us_;
++        startSd = sd_;
++    }
++    void sample(uint32_t bytes_) {
++        cur.samples++;
++        cur.bytes += bytes_;
++    }
++    void end(uint32_t us_, const SdCounters& sd_) {
++        if ((depth == 0) || (--depth != 0)) return;
++        cur.us = us_ - startUs;
++        cur.sdCycles = sd_.cycles - startSd.cycles;
++        cur.sdSectors = sd_.sectors - startSd.sectors;
++        cur.sdCalls = sd_.calls - startSd.calls;
++        last = cur;
++        finished++;
++    }
++};
++
++/* SD read test -------------------------------------------------------------*/
++
++enum SdTestState : uint8_t { SDT_IDLE = 0, SDT_RUN, SDT_OK, SDT_ERROR, SDT_MISMATCH, SDT_SKIPPED };
++
++struct SdTestRow {
++    SdTestState state;
++    uint8_t passes;      // finished
++    uint32_t kbPerSec;   // 1000 bytes
++    uint32_t error;      // HAL_SD_ERROR_... of the failed read, 0 = no answer in time
++};
++
++// FNV-1a over 32-bit words
++inline uint32_t hashWords(uint32_t h_, const uint32_t* p_, uint32_t n_) {
++    for (uint32_t i = 0; i < n_; i++) h_ = (h_ ^ p_[i]) * 16777619u;
++    return h_;
++}
++
++}  // namespace diag
+diff --git a/02 Software/Drumboy-Pro-App-H723/FATFS/Target/sd_diskio.c b/02 Software/Drumboy-Pro-App-H723/FATFS/Target/sd_diskio.c
+index 15e2fb8..ffd9e1f 100644
+--- a/02 Software/Drumboy-Pro-App-H723/FATFS/Target/sd_diskio.c	
++++ b/02 Software/Drumboy-Pro-App-H723/FATFS/Target/sd_diskio.c	
+@@ -388,7 +388,7 @@ static int SD_recover(void)
+   return 0;
+ }
+ 
+-DRESULT SD_read(BYTE lun, BYTE *buff, DWORD sector, UINT count)
++static DRESULT SD_readRetried(BYTE lun, BYTE *buff, DWORD sector, UINT count)
+ {
+   for (uint8_t attempt = 0; attempt < SD_RETRIES; attempt++)
+   {
+@@ -416,6 +416,35 @@ DRESULT SD_read(BYTE lun, BYTE *buff, DWORD sector, UINT count)
+   return RES_ERROR;
+ }
+ 
++/* DIAGNOSTICS build: time, sectors and calls of all reads (Controller.cpp, Diag.h); main loop only */
++volatile uint64_t sdReadCycles = 0;
++volatile uint32_t sdReadSectors = 0, sdReadCalls = 0;
++
++/* SD read test: one try, no retries (a dead speed would wait out every 2 s timeout); sdLastError says why it failed */
++volatile uint32_t sdLastError = 0;
++
++DRESULT SD_readDiag(BYTE *buff, DWORD sector, UINT count)
++{
++  sdLastError = 0;
++  if (BSP_SD_IsDetected() != SD_PRESENT) return RES_NOTRDY;
++  return SD_readOnce(0, buff, sector, count);
++}
++
++int SD_recoverDiag(void)
++{
++  return SD_recover();
++}
++
++DRESULT SD_read(BYTE lun, BYTE *buff, DWORD sector, UINT count)
++{
++  const uint32_t start = DWT->CYCCNT;
++  const DRESULT res = SD_readRetried(lun, buff, sector, count);
++  sdReadCycles += DWT->CYCCNT - start;
++  sdReadSectors += count;
++  sdReadCalls++;
++  return res;
++}
++
+ #if _USE_WRITE == 1
+ DRESULT SD_write(BYTE lun, const BYTE *buff, DWORD sector, UINT count)
+ {
+@@ -538,6 +567,7 @@ void BSP_SD_ErrorCallback(void)
+ /* A transfer error (CRC, timeout, IDMA) ends the wait at once instead of after SD_TIMEOUT (SD_waitTransfer aborts). */
+ void HAL_SD_ErrorCallback(SD_HandleTypeDef *hsd)
+ {
++  sdLastError = hsd->ErrorCode;  /* before the abort clears it (SD read test) */
+   (void)hsd;
+   ReadStatus = 2;
+   WriteStatus = 2;
